@@ -1,0 +1,9 @@
+[package]
+name = "tycoder-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+tycoder-ai = { path = "../tycoder-ai" }
