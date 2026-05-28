@@ -220,6 +220,16 @@ pub enum LlmEvent {
         /// 本次增量参数片段。
         delta: String,
     },
+    /// 工具调用完成
+    ToolCallEnd {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    Usage {
+        // TODO: 更改字段名和类型
+        used_tokens: u32,
+    },
     /// 流式输出已完成。
     Done { finish_reason: String },
     /// 流式输出过程中发生错误。
@@ -293,21 +303,27 @@ impl PromptCacheRetention {
 }
 
 /// 推理强度级别（跨模型选项的标准化抽象）。
+///
+/// DeepSeek reasoning-effort tier: "off" | "low" | "medium" | "high" | "max".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingLevel {
+    Off,
     Low,
     Medium,
     High,
+    Max,
 }
 
 impl ThinkingLevel {
     /// 返回 OpenAI Responses `reasoning.effort` 的 wire 值。
     pub fn as_wire_value(self) -> &'static str {
         match self {
+            Self::Off => "off",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Max => "max",
         }
     }
 }
