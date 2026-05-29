@@ -559,7 +559,7 @@ impl<A: ChatAccumulator> OpenAiProvider<A> {
         };
         let tools_text = serde_json::to_string(&tools_json).unwrap_or_default();
         format!(
-            "astrcode-{}",
+            "tycoder-{}",
             stable_hash_hex(&[self.model_id.as_str(), sys.as_str(), tools_text.as_str()])
         )
     }
@@ -997,7 +997,7 @@ mod tests {
         assert!(
             body["prompt_cache_key"]
                 .as_str()
-                .is_some_and(|k| k.starts_with("astrcode-"))
+                .is_some_and(|k| k.starts_with("tycoder-"))
         );
         assert_eq!(body["prompt_cache_retention"], "24h");
     }
