@@ -10,8 +10,9 @@ use tokio::sync::mpsc;
 use tycoder_core::llm::{LlmClientConfig, LlmError, LlmEvent};
 
 use crate::{
+    providers::StreamEventParser,
     retry::RetryPolicy,
-    sse_decoder::{SseLineReader, Utf8StreamDecoder},
+    sse_decoder::SseStreamParser,
 };
 
 /// 根据 LlmClientConfig 构建 reqwest::Client。
@@ -26,164 +27,6 @@ pub fn build_client(config: &LlmClientConfig) -> reqwest::Client {
         })
 }
 
-/// 发起带重试的 HTTP POST 流式请求，并通过回调解析 SSE 事件。
-///
-/// `parse_sse_line` 会在每条 SSE `data:` 行到达时被调用。
-/// 对于 Anthropic 风格的 `event:` + `data:` 行，使用 [`stream_with_event_type`]。
-pub async fn stream_with_retry(
-    client: reqwest::Client,
-    endpoint: String,
-    headers: Vec<(String, String)>,
-    body: serde_json::Value,
-    retry: RetryPolicy,
-    tx: mpsc::UnboundedSender<LlmEvent>,
-    parse_sse_line: impl Fn(&str, &mpsc::UnboundedSender<LlmEvent>),
-) -> Result<(), LlmError> {
-    let mut attempt = 0;
-
-    loop {
-        attempt += 1;
-        let mut req = client
-            .post(&endpoint)
-            .header("content-type", "application/json");
-        for (key, value) in &headers {
-            req = req.header(key.as_str(), value.as_str());
-        }
-
-        let response = match req.json(&body).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                if retry.should_retry_transport(attempt) {
-                    let delay = retry.delay(attempt);
-                    tracing::warn!(
-                        "LLM request failed with transport error (attempt {attempt}/{}), retrying \
-                         after {}ms: {e}",
-                        retry.max_transport_retries,
-                        delay.as_millis(),
-                    );
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-                return Err(transport_error("send request", &endpoint, e));
-            }
-        };
-
-        let status = response.status();
-        if status.is_success() {
-            match parse_sse_response(response, &tx, &parse_sse_line).await {
-                Ok(()) => return Ok(()),
-                Err(LlmError::Transport(msg)) => {
-                    if retry.should_retry_transport(attempt) {
-                        let delay = retry.delay(attempt);
-                        tracing::warn!(
-                            "LLM stream read failed with transport error (attempt {attempt}/{}), \
-                             retrying after {}ms: {msg}",
-                            retry.max_transport_retries,
-                            delay.as_millis(),
-                        );
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                    return Err(LlmError::Transport(msg));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        if retry.should_retry(attempt, status.as_u16()) {
-            let delay = retry.delay(attempt);
-            tracing::warn!(
-                "LLM request failed with {status}, retrying (attempt {attempt}/{}) after {}ms",
-                retry.max_retries,
-                delay.as_millis()
-            );
-            tokio::time::sleep(delay).await;
-            continue;
-        }
-
-        let text = read_http_error_body(response, &endpoint).await;
-        return Err(classify_error(status.as_u16(), text));
-    }
-}
-
-/// 发起带重试的 SSE 流式请求，支持 `event:` + `data:` 行模式（Anthropic 风格）。
-///
-/// `handle_event` 参数为 `(event_type, data_json)`。
-pub async fn stream_with_event_type(
-    client: reqwest::Client,
-    endpoint: String,
-    headers: Vec<(String, String)>,
-    body: serde_json::Value,
-    retry: RetryPolicy,
-    tx: mpsc::UnboundedSender<LlmEvent>,
-    handle_event: impl Fn(&str, &serde_json::Value, &mpsc::UnboundedSender<LlmEvent>),
-) -> Result<(), LlmError> {
-    let mut attempt = 0;
-
-    loop {
-        attempt += 1;
-        let mut req = client
-            .post(&endpoint)
-            .header("content-type", "application/json");
-        for (key, value) in &headers {
-            req = req.header(key.as_str(), value.as_str());
-        }
-
-        let response = match req.json(&body).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                if retry.should_retry_transport(attempt) {
-                    let delay = retry.delay(attempt);
-                    tracing::warn!(
-                        "LLM request failed with transport error (attempt {attempt}/{}), retrying \
-                         after {}ms: {e}",
-                        retry.max_transport_retries,
-                        delay.as_millis(),
-                    );
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-                return Err(transport_error("send request", &endpoint, e));
-            }
-        };
-
-        let status = response.status();
-        if status.is_success() {
-            match parse_sse_response_with_event_type(response, &tx, &handle_event).await {
-                Ok(()) => return Ok(()),
-                Err(LlmError::Transport(msg)) => {
-                    if retry.should_retry_transport(attempt) {
-                        let delay = retry.delay(attempt);
-                        tracing::warn!(
-                            "LLM stream read failed with transport error (attempt {attempt}/{}), \
-                             retrying after {}ms: {msg}",
-                            retry.max_transport_retries,
-                            delay.as_millis(),
-                        );
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                    return Err(LlmError::Transport(msg));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        if retry.should_retry(attempt, status.as_u16()) {
-            let delay = retry.delay(attempt);
-            tracing::warn!(
-                "LLM request failed with {status}, retrying (attempt {attempt}/{}) after {}ms",
-                retry.max_retries,
-                delay.as_millis()
-            );
-            tokio::time::sleep(delay).await;
-            continue;
-        }
-
-        let text = read_http_error_body(response, &endpoint).await;
-        return Err(classify_error(status.as_u16(), text));
-    }
-}
 
 /// 读取非 2xx 响应体；传输失败时记录并返回空串（仍附带 HTTP 状态码）。
 pub async fn read_http_error_body(response: reqwest::Response, endpoint: &str) -> String {
@@ -200,175 +43,7 @@ pub async fn read_http_error_body(response: reqwest::Response, endpoint: &str) -
     }
 }
 
-async fn parse_sse_response(
-    response: reqwest::Response,
-    tx: &mpsc::UnboundedSender<LlmEvent>,
-    parse_line: impl Fn(&str, &mpsc::UnboundedSender<LlmEvent>),
-) -> Result<(), LlmError> {
-    let endpoint = response.url().to_string();
-    let status = response.status();
-    let content_type = header_value(response.headers(), reqwest::header::CONTENT_TYPE);
-    let content_encoding = header_value(response.headers(), reqwest::header::CONTENT_ENCODING);
-    let mut stream = response.bytes_stream();
-    let mut decoder = Utf8StreamDecoder::new();
-    let mut line_reader = SseLineReader::new();
-    let mut bytes_read = 0usize;
-    let mut has_data_line = false;
-    let mut body_preview = String::new();
 
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| {
-            stream_body_error(
-                &endpoint,
-                status.as_u16(),
-                content_type.as_deref(),
-                content_encoding.as_deref(),
-                bytes_read,
-                e,
-            )
-        })?;
-        bytes_read += bytes.len();
-        if body_preview.is_empty() && !bytes.is_empty() {
-            let preview_len = bytes.len().min(512);
-            body_preview = String::from_utf8_lossy(&bytes[..preview_len]).to_string();
-        }
-        if let Some(text) = decoder.push(&bytes) {
-            for line in line_reader.push_chunk(&text) {
-                if line.starts_with("data:") {
-                    has_data_line = true;
-                }
-                process_data_line(&line, tx, &parse_line);
-            }
-        }
-    }
-    drain_decoder(&mut decoder, &mut line_reader, tx, &parse_line);
-
-    if bytes_read > 0 && !has_data_line {
-        return Err(LlmError::StreamParse(format!(
-            "LLM returned 200 but response is not valid SSE (no data: lines found). Content-Type: \
-             {}, bytes: {}, preview: {}",
-            content_type.as_deref().unwrap_or("<missing>"),
-            bytes_read,
-            truncate_str(&body_preview, 256),
-        )));
-    }
-
-    Ok(())
-}
-
-async fn parse_sse_response_with_event_type(
-    response: reqwest::Response,
-    tx: &mpsc::UnboundedSender<LlmEvent>,
-    handle_event: impl Fn(&str, &serde_json::Value, &mpsc::UnboundedSender<LlmEvent>),
-) -> Result<(), LlmError> {
-    let endpoint = response.url().to_string();
-    let status = response.status();
-    let content_type = header_value(response.headers(), reqwest::header::CONTENT_TYPE);
-    let content_encoding = header_value(response.headers(), reqwest::header::CONTENT_ENCODING);
-    let mut stream = response.bytes_stream();
-    let mut decoder = Utf8StreamDecoder::new();
-    let mut line_reader = SseLineReader::new();
-    let mut current_event_type = String::new();
-    let mut bytes_read = 0usize;
-    let mut has_data_line = false;
-    let mut body_preview = String::new();
-
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| {
-            stream_body_error(
-                &endpoint,
-                status.as_u16(),
-                content_type.as_deref(),
-                content_encoding.as_deref(),
-                bytes_read,
-                e,
-            )
-        })?;
-        bytes_read += bytes.len();
-        if body_preview.is_empty() && !bytes.is_empty() {
-            let preview_len = bytes.len().min(512);
-            body_preview = String::from_utf8_lossy(&bytes[..preview_len]).to_string();
-        }
-        if let Some(text) = decoder.push(&bytes) {
-            for line in line_reader.push_chunk(&text) {
-                if let Some(ev_type) = line.strip_prefix("event:") {
-                    current_event_type = ev_type.trim().to_string();
-                    continue;
-                }
-                if let Some(data) = line.strip_prefix("data:") {
-                    has_data_line = true;
-                    let data = data.trim();
-                    if data == "[DONE]" || data.is_empty() {
-                        continue;
-                    }
-                    if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
-                        handle_event(&current_event_type, &event, tx);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(tail) = decoder.finish() {
-        for line in line_reader.push_chunk(&tail) {
-            if let Some(data) = line.strip_prefix("data:") {
-                has_data_line = true;
-                if let Ok(event) = serde_json::from_str::<serde_json::Value>(data.trim()) {
-                    handle_event("", &event, tx);
-                }
-            }
-        }
-    }
-    if let Some(line) = line_reader.flush() {
-        if let Some(data) = line.strip_prefix("data:") {
-            has_data_line = true;
-            if let Ok(event) = serde_json::from_str::<serde_json::Value>(data.trim()) {
-                handle_event("", &event, tx);
-            }
-        }
-    }
-
-    if bytes_read > 0 && !has_data_line {
-        return Err(LlmError::StreamParse(format!(
-            "LLM returned 200 but response is not valid SSE (no data: lines found). Content-Type: \
-             {}, bytes: {}, preview: {}",
-            content_type.as_deref().unwrap_or("<missing>"),
-            bytes_read,
-            truncate_str(&body_preview, 256),
-        )));
-    }
-
-    Ok(())
-}
-
-fn process_data_line(
-    line: &str,
-    tx: &mpsc::UnboundedSender<LlmEvent>,
-    parse_line: impl Fn(&str, &mpsc::UnboundedSender<LlmEvent>),
-) {
-    if let Some(data) = line.strip_prefix("data:") {
-        let data = data.trim();
-        if data.is_empty() {
-            return;
-        }
-        parse_line(data, tx);
-    }
-}
-
-fn drain_decoder(
-    decoder: &mut Utf8StreamDecoder,
-    line_reader: &mut SseLineReader,
-    tx: &mpsc::UnboundedSender<LlmEvent>,
-    parse_line: impl Fn(&str, &mpsc::UnboundedSender<LlmEvent>),
-) {
-    if let Some(tail) = decoder.finish() {
-        for line in line_reader.push_chunk(&tail) {
-            process_data_line(&line, tx, &parse_line);
-        }
-    }
-    if let Some(line) = line_reader.flush() {
-        process_data_line(&line, tx, &parse_line);
-    }
-}
 
 fn truncate_str(s: &str, max_chars: usize) -> &str {
     if s.len() <= max_chars {
@@ -422,16 +97,6 @@ pub fn stream_body_error(
     ))
 }
 
-fn header_value(
-    headers: &reqwest::header::HeaderMap,
-    name: reqwest::header::HeaderName,
-) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string)
-}
-
 fn error_source_chain(error: &reqwest::Error) -> String {
     let mut message = String::new();
     let mut source = std::error::Error::source(error);
@@ -481,6 +146,153 @@ fn is_sensitive_query_key(key: &str) -> bool {
     )
 }
 
+// ─── 统一 SSE 流式请求 ─────────────────────────────────────────────────
+
+/// 发起带重试的 HTTP POST SSE 流式请求。
+///
+/// 使用 [`SseStreamParser`]（Layer 1）统一处理 `data:` 和 `event:`+`data:`
+/// 两种 SSE 协议，再委派给 `parser`（Layer 2，[`StreamEventParser`]）做
+/// provider 特定的内容解析。
+pub async fn stream_sse(
+    client: reqwest::Client,
+    endpoint: String,
+    headers: Vec<(String, String)>,
+    body: serde_json::Value,
+    retry: RetryPolicy,
+    tx: mpsc::UnboundedSender<LlmEvent>,
+    parser: &mut impl StreamEventParser,
+) -> Result<(), LlmError> {
+    let mut attempt = 0;
+
+    loop {
+        attempt += 1;
+        let mut req = client
+            .post(&endpoint)
+            .header("content-type", "application/json");
+        for (key, value) in &headers {
+            req = req.header(key.as_str(), value.as_str());
+        }
+
+        let response = match req.json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if retry.should_retry_transport(attempt) {
+                    let delay = retry.delay(attempt);
+                    tracing::warn!(
+                        "LLM request failed with transport error (attempt {attempt}/{}), retrying \
+                         after {}ms: {e}",
+                        retry.max_transport_retries,
+                        delay.as_millis(),
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(transport_error("send request", &endpoint, e));
+            }
+        };
+
+        let status = response.status();
+        if status.is_success() {
+            match parse_sse_response_body(response, &tx, parser).await {
+                Ok(()) => return Ok(()),
+                Err(LlmError::Transport(msg)) => {
+                    if retry.should_retry_transport(attempt) {
+                        let delay = retry.delay(attempt);
+                        tracing::warn!(
+                            "LLM stream read failed with transport error (attempt {attempt}/{}), \
+                             retrying after {}ms: {msg}",
+                            retry.max_transport_retries,
+                            delay.as_millis(),
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(LlmError::Transport(msg));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if retry.should_retry(attempt, status.as_u16()) {
+            let delay = retry.delay(attempt);
+            tracing::warn!(
+                "LLM request failed with {status}, retrying (attempt {attempt}/{}) after {}ms",
+                retry.max_retries,
+                delay.as_millis()
+            );
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+
+        let text = read_http_error_body(response, &endpoint).await;
+        return Err(classify_error(status.as_u16(), text));
+    }
+}
+
+/// 解析 SSE 响应体：字节 → UTF-8 → SSE 行 → `SseEvent` → `StreamEventParser`。
+async fn parse_sse_response_body(
+    response: reqwest::Response,
+    tx: &mpsc::UnboundedSender<LlmEvent>,
+    parser: &mut impl StreamEventParser,
+) -> Result<(), LlmError> {
+    let endpoint = response.url().to_string();
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let content_encoding = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let mut stream = response.bytes_stream();
+    let mut sse_parser = SseStreamParser::new();
+    let mut bytes_read = 0usize;
+    let mut has_data = false;
+    let mut body_preview = String::new();
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| {
+            stream_body_error(
+                &endpoint,
+                status.as_u16(),
+                content_type.as_deref(),
+                content_encoding.as_deref(),
+                bytes_read,
+                e,
+            )
+        })?;
+        bytes_read += bytes.len();
+        if body_preview.is_empty() && !bytes.is_empty() {
+            body_preview = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_string();
+        }
+        for event in sse_parser.push_chunk(&bytes) {
+            has_data = true;
+            parser.ingest_event(event, tx);
+        }
+    }
+
+    if let Some(event) = sse_parser.finish() {
+        has_data = true;
+        parser.ingest_event(event, tx);
+    }
+
+    parser.stream_ended(tx);
+
+    if bytes_read > 0 && !has_data {
+        return Err(LlmError::StreamParse(format!(
+            "LLM returned 200 but no SSE data found. Content-Type: {}, bytes: {}, preview: {}",
+            content_type.as_deref().unwrap_or("<missing>"),
+            bytes_read,
+            truncate_str(&body_preview, 256),
+        )));
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -493,9 +305,32 @@ mod tests {
         net::TcpListener,
         sync::mpsc,
     };
-    use tycoder_core::llm::LlmClientConfig;
+    use tycoder_core::llm::{LlmClientConfig, LlmEvent};
+
+    use crate::{providers::StreamEventParser, sse_decoder::SseEvent};
 
     use super::*;
+
+    /// A simple parser that captures SSE data lines into a shared Vec.
+    struct CapturingParser {
+        lines: Arc<Mutex<Vec<String>>>,
+        done_sent: bool,
+    }
+
+    impl StreamEventParser for CapturingParser {
+        fn ingest_event(&mut self, event: SseEvent, _tx: &mpsc::UnboundedSender<LlmEvent>) {
+            self.lines.lock().unwrap().push(event.data);
+        }
+
+        fn stream_ended(&mut self, tx: &mpsc::UnboundedSender<LlmEvent>) {
+            if !self.done_sent {
+                self.done_sent = true;
+                let _ = tx.send(LlmEvent::Done {
+                    finish_reason: "stop".into(),
+                });
+            }
+        }
+    }
 
     #[tokio::test]
     async fn streaming_client_uses_idle_read_timeout_not_total_timeout() {
@@ -532,9 +367,13 @@ mod tests {
         let client = build_client(&config);
         let (tx, _rx) = mpsc::unbounded_channel();
         let lines = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&lines);
 
-        stream_with_retry(
+        let mut parser = CapturingParser {
+            lines: Arc::clone(&lines),
+            done_sent: false,
+        };
+
+        stream_sse(
             client,
             format!("http://{addr}/stream"),
             Vec::new(),
@@ -545,9 +384,7 @@ mod tests {
                 max_transport_retries: 0,
             },
             tx,
-            move |line, _| {
-                captured.lock().unwrap().push(line.to_string());
-            },
+            &mut parser,
         )
         .await
         .unwrap();

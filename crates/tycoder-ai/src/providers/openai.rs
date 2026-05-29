@@ -5,18 +5,284 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use tycoder_core::{config::OpenAiApiMode, llm::*, tool::ToolDefinition};
+use tycoder_core::{llm::*, tool::ToolDefinition};
 
 use crate::{
-    http::{build_client, read_http_error_body, stream_body_error, transport_error},
+    http::{build_client, stream_sse},
+    providers::StreamEventParser,
     retry::RetryPolicy,
-    serialization::{
-        chat_message_to_json, prompt_cache_retention_wire_value, responses_input_items,
-        responses_tools_json, stable_hash_hex, system_text, tools_to_json,
-    },
-    sse_decoder::{SseLineReader, Utf8StreamDecoder, clean_json_fragment},
+    serialization::{stable_hash_hex, system_text},
+    sse_decoder::{SseEvent, clean_json_fragment},
 };
+
+// ─── OpenAI 特有类型（从 tycoder-core 迁移） ──────────────────────────
+
+/// OpenAI API 模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiApiMode {
+    ChatCompletions,
+    Responses,
+}
+
+/// OpenAI prompt cache retention 声明。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheRetention {
+    /// 使用服务端默认的短期内存缓存。
+    InMemory,
+    /// 请求保留更长的 24 小时缓存。
+    #[serde(rename = "24h")]
+    TwentyFourHours,
+}
+
+impl PromptCacheRetention {
+    /// 返回 OpenAI 兼容请求体中的 wire 值。
+    #[allow(dead_code)]
+    pub fn as_wire_value(self) -> &'static str {
+        match self {
+            Self::InMemory => "in_memory",
+            Self::TwentyFourHours => "24h",
+        }
+    }
+}
+
+/// 将 `ThinkingLevel` 映射为 OpenAI Responses `reasoning.effort` wire 值。
+pub fn thinking_level_wire_value(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off => "off",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Max => "max",
+    }
+}
+
+// ─── OpenAI 序列化 ─────────────────────────────────────────────────────
+
+pub(crate) fn tools_to_json(tools: &[ToolDefinition]) -> serde_json::Value {
+    serde_json::Value::Array(
+        tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }
+                })
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn responses_tools_json(tools: &[ToolDefinition]) -> serde_json::Value {
+    serde_json::Value::Array(
+        tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                    "strict": false,
+                })
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn chat_message_to_json(message: &LlmMessage) -> serde_json::Value {
+    match message.role {
+        LlmRole::Tool => {
+            let Some(LlmContent::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            }) = message.content.first()
+            else {
+                return serde_json::json!({"role": "tool", "tool_call_id": "", "content": ""});
+            };
+            serde_json::json!({"role": "tool", "tool_call_id": tool_call_id, "content": content})
+        }
+        LlmRole::Assistant
+            if message
+                .content
+                .iter()
+                .any(|c| matches!(c, LlmContent::ToolCall { .. })) =>
+        {
+            let tool_calls: Vec<serde_json::Value> = message
+                .content
+                .iter()
+                .filter_map(|content| match content {
+                    LlmContent::ToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                    } => Some(serde_json::json!({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": arguments.to_string()
+                        }
+                    })),
+                    _ => None,
+                })
+                .collect();
+            let mut obj = serde_json::json!({
+                "role": "assistant",
+                "content": chat_content_to_json(&message.content),
+                "tool_calls": tool_calls
+            });
+            set_reasoning_content(&mut obj, &message.reasoning_content);
+            obj
+        }
+        _ => {
+            let role = match message.role {
+                LlmRole::System => "system",
+                LlmRole::User => "user",
+                LlmRole::Assistant => "assistant",
+                LlmRole::Tool => "tool",
+            };
+            let mut obj = serde_json::json!({
+                "role": role,
+                "content": chat_content_to_json(&message.content),
+            });
+            if matches!(message.role, LlmRole::Assistant) {
+                set_reasoning_content(&mut obj, &message.reasoning_content);
+            }
+            if matches!(message.role, LlmRole::Tool)
+                && let Some(ref name) = message.name
+            {
+                obj["name"] = serde_json::json!(name);
+            }
+            obj
+        }
+    }
+}
+
+fn set_reasoning_content(obj: &mut serde_json::Value, reasoning_content: &Option<String>) {
+    if let Some(rc) = reasoning_content {
+        obj["reasoning_content"] = serde_json::json!(rc);
+    }
+}
+
+fn chat_content_to_json(content: &[LlmContent]) -> serde_json::Value {
+    let has_image = content
+        .iter()
+        .any(|p| matches!(p, LlmContent::Image { .. }));
+    if !has_image {
+        let text = content
+            .iter()
+            .filter_map(|p| match p {
+                LlmContent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        return serde_json::json!(text);
+    }
+    serde_json::Value::Array(
+        content
+            .iter()
+            .filter_map(|p| match p {
+                LlmContent::Text { text } => {
+                    Some(serde_json::json!({"type": "text", "text": text}))
+                }
+                LlmContent::Image { base64, media_type } => Some(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{};base64,{}", media_type, base64)}
+                })),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn responses_input_items(message: &LlmMessage) -> Vec<serde_json::Value> {
+    match message.role {
+        LlmRole::User => vec![serde_json::json!({
+            "role": "user",
+            "content": responses_message_content(&message.content, true)
+        })],
+        LlmRole::Assistant => {
+            let mut items = Vec::new();
+            let text_content = responses_message_content(&message.content, false);
+            if text_content.as_array().is_some_and(|c| !c.is_empty()) {
+                items.push(serde_json::json!({"role": "assistant", "content": text_content}));
+            }
+            for content in &message.content {
+                if let LlmContent::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                } = content
+                {
+                    items.push(serde_json::json!({
+                        "type": "function_call",
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": arguments.to_string()
+                    }));
+                }
+            }
+            items
+        }
+        LlmRole::Tool => message
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                LlmContent::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } => Some(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": tool_call_id,
+                    "output": content
+                })),
+                _ => None,
+            })
+            .collect(),
+        LlmRole::System => Vec::new(),
+    }
+}
+
+fn responses_message_content(content: &[LlmContent], input: bool) -> serde_json::Value {
+    serde_json::Value::Array(
+        content
+            .iter()
+            .filter_map(|p| match p {
+                LlmContent::Text { text } => {
+                    let kind = if input { "input_text" } else { "output_text" };
+                    Some(serde_json::json!({"type": kind, "text": text}))
+                }
+                LlmContent::Image { base64, media_type } if input => Some(serde_json::json!({
+                    "type": "input_image",
+                    "image_url": format!("data:{};base64,{}", media_type, base64)
+                })),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn prompt_cache_retention_wire_value(
+    api_mode: OpenAiApiMode,
+    retention: PromptCacheRetention,
+) -> &'static str {
+    match (api_mode, retention) {
+        (_, PromptCacheRetention::TwentyFourHours) => "24h",
+        (OpenAiApiMode::ChatCompletions, PromptCacheRetention::InMemory) => "in_memory",
+        (OpenAiApiMode::Responses, PromptCacheRetention::InMemory) => "in-memory",
+    }
+}
 
 // ─── ChatAccumulator trait ──────────────────────────────────────────────
 
@@ -68,6 +334,7 @@ pub struct StandardAccumulator {
 }
 
 impl StandardAccumulator {
+    #[allow(dead_code)]
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -83,33 +350,33 @@ impl StandardAccumulator {
         let partial = self.tool_calls.entry(index).or_default();
         if let Some(id) = id {
             partial.id = Some(id.to_string());
-        } else if partial.id.is_none() {
-            if let Some(fallback) = fallback_id {
-                partial.id = Some(fallback.to_string());
-            }
+        } else if partial.id.is_none()
+            && let Some(fallback) = fallback_id
+        {
+            partial.id = Some(fallback.to_string());
         }
         if let Some(name) = function["name"].as_str() {
             partial.name = Some(name.to_string());
         }
 
         let arguments = function.get("arguments").and_then(json_argument_fragment);
-        if !partial.started {
-            if let Some(name) = partial.name.clone() {
-                let call_id = chat_tool_call_id(index, partial);
-                partial.emitted_call_id = Some(call_id.clone());
-                partial.started = true;
-                let _ = tx.send(LlmEvent::ToolCallStart {
+        if !partial.started
+            && let Some(name) = partial.name.clone()
+        {
+            let call_id = chat_tool_call_id(index, partial);
+            partial.emitted_call_id = Some(call_id.clone());
+            partial.started = true;
+            let _ = tx.send(LlmEvent::ToolCallStart {
+                call_id: call_id.clone(),
+                name,
+                arguments: String::new(),
+            });
+            if !partial.pending_arguments.is_empty() {
+                let delta = std::mem::take(&mut partial.pending_arguments);
+                let _ = tx.send(LlmEvent::ToolCallDelta {
                     call_id: call_id.clone(),
-                    name,
-                    arguments: String::new(),
+                    delta,
                 });
-                if !partial.pending_arguments.is_empty() {
-                    let delta = std::mem::take(&mut partial.pending_arguments);
-                    let _ = tx.send(LlmEvent::ToolCallDelta {
-                        call_id: call_id.clone(),
-                        delta,
-                    });
-                }
             }
         }
 
@@ -240,13 +507,13 @@ impl ChatAccumulator for StandardAccumulator {
                         self.ingest_legacy_function_call_delta(function_call, tx);
                     }
                 }
-                if let Some(finish) = choice["finish_reason"].as_str() {
-                    if !self.done_sent {
-                        self.done_sent = true;
-                        let _ = tx.send(LlmEvent::Done {
-                            finish_reason: finish.to_string(),
-                        });
-                    }
+                if let Some(finish) = choice["finish_reason"].as_str()
+                    && !self.done_sent
+                {
+                    self.done_sent = true;
+                    let _ = tx.send(LlmEvent::Done {
+                        finish_reason: finish.to_string(),
+                    });
                 }
             }
         }
@@ -307,15 +574,15 @@ impl ChatAccumulator for StandardAccumulator {
                 partial.name = Some(name);
                 let item_arguments = item.get("arguments").and_then(json_argument_fragment);
                 let started_call_id = self.emit_response_tool_start(&item_id, tx);
-                if let (Some(call_id), Some(arguments)) = (started_call_id, item_arguments) {
-                    if !arguments.is_empty() {
-                        let partial = self.response_tool_items.entry(item_id.clone()).or_default();
-                        partial.arguments_delta_seen = true;
-                        let _ = tx.send(LlmEvent::ToolCallDelta {
-                            call_id,
-                            delta: arguments,
-                        });
-                    }
+                if let (Some(call_id), Some(arguments)) = (started_call_id, item_arguments)
+                    && !arguments.is_empty()
+                {
+                    let partial = self.response_tool_items.entry(item_id.clone()).or_default();
+                    partial.arguments_delta_seen = true;
+                    let _ = tx.send(LlmEvent::ToolCallDelta {
+                        call_id,
+                        delta: arguments,
+                    });
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -358,17 +625,16 @@ impl ChatAccumulator for StandardAccumulator {
                         .unwrap_or(fallback_call_id)
                 };
                 let partial = self.response_tool_items.entry(item_id).or_default();
-                if !partial.arguments_delta_seen {
-                    if let Some(arguments) = event.get("arguments").and_then(json_argument_fragment)
-                    {
-                        if arguments.is_empty() {
-                            return;
-                        }
-                        let _ = tx.send(LlmEvent::ToolCallDelta {
-                            call_id,
-                            delta: arguments,
-                        });
+                if !partial.arguments_delta_seen
+                    && let Some(arguments) = event.get("arguments").and_then(json_argument_fragment)
+                {
+                    if arguments.is_empty() {
+                        return;
                     }
+                    let _ = tx.send(LlmEvent::ToolCallDelta {
+                        call_id,
+                        delta: arguments,
+                    });
                 }
             }
             "response.completed" if !self.done_sent => {
@@ -390,36 +656,114 @@ impl ChatAccumulator for StandardAccumulator {
     }
 }
 
+// ─── OpenAiStreamParser (Layer 2) ────────────────────────────────────────
+
+/// OpenAI 兼容的 [`StreamEventParser`] 实现。
+///
+/// 将 [`SseEvent`] 的 JSON 载荷解析后委派给内部的 [`ChatAccumulator`]。
+struct OpenAiStreamParser<A: ChatAccumulator> {
+    accumulator: A,
+    api_mode: OpenAiApiMode,
+}
+
+impl<A: ChatAccumulator> OpenAiStreamParser<A> {
+    fn new(api_mode: OpenAiApiMode) -> Self {
+        Self {
+            accumulator: A::default(),
+            api_mode,
+        }
+    }
+}
+
+impl<A: ChatAccumulator> StreamEventParser for OpenAiStreamParser<A> {
+    fn ingest_event(&mut self, event: SseEvent, tx: &mpsc::UnboundedSender<LlmEvent>) {
+        let data = event.data.trim();
+
+        // Handle [DONE] sentinel
+        if data == "[DONE]" {
+            emit_done_once(&mut self.accumulator, tx);
+            return;
+        }
+
+        // Parse JSON
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
+            ingest_sse_event(&value, &mut self.accumulator, self.api_mode, tx);
+            return;
+        }
+
+        // Retry with control-character cleanup
+        let cleaned = clean_json_fragment(data);
+        if cleaned != data
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&cleaned)
+        {
+            ingest_sse_event(&value, &mut self.accumulator, self.api_mode, tx);
+            return;
+        }
+
+        let api_mode_name = match self.api_mode {
+            OpenAiApiMode::ChatCompletions => "Chat Completions",
+            OpenAiApiMode::Responses => "Responses",
+        };
+        tracing::warn!(
+            "Failed to parse {} SSE data: {} bytes, preview: {:?}",
+            api_mode_name,
+            data.len(),
+            &data[..data.len().min(80)]
+        );
+    }
+
+    fn stream_ended(&mut self, tx: &mpsc::UnboundedSender<LlmEvent>) {
+        if !self.accumulator.done_sent() {
+            self.accumulator.mark_done();
+            let _ = tx.send(LlmEvent::Done {
+                finish_reason: "stop".into(),
+            });
+        }
+    }
+}
+
 // ─── OpenAiProvider ─────────────────────────────────────────────────────
 
 pub struct OpenAiProvider<A: ChatAccumulator = StandardAccumulator> {
     config: LlmClientConfig,
     api_mode: OpenAiApiMode,
-    model_id: String,
     model_limits_val: ModelLimits,
     client: reqwest::Client,
+    supports_prompt_cache_key: bool,
+    prompt_cache_retention: Option<PromptCacheRetention>,
+    thinking_level: Option<ThinkingLevel>,
     _phantom: std::marker::PhantomData<A>,
 }
 
 impl<A: ChatAccumulator> OpenAiProvider<A> {
-    pub fn new(
-        config: LlmClientConfig,
-        api_mode: OpenAiApiMode,
-        model_id: String,
-        max_tokens: Option<u32>,
-        context_limit: Option<usize>,
-    ) -> Self {
+    pub fn new(config: LlmClientConfig, api_mode: OpenAiApiMode) -> Self {
+        let supports_prompt_cache_key = config
+            .extras
+            .get("supports_prompt_cache_key")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let prompt_cache_retention = config
+            .extras
+            .get("prompt_cache_retention")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let thinking_level = config
+            .extras
+            .get("thinking_level")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
         let client = build_client(&config);
+        let model_limits_val = ModelLimits {
+            max_input_tokens: config.context_limit.unwrap_or(65536),
+            max_output_tokens: config.max_tokens.unwrap_or(8192) as usize,
+        };
         Self {
             config,
             api_mode,
-            model_id,
-            _phantom: std::marker::PhantomData,
-            model_limits_val: ModelLimits {
-                max_input_tokens: context_limit.unwrap_or(65536),
-                max_output_tokens: max_tokens.unwrap_or(8192) as usize,
-            },
+            model_limits_val,
             client,
+            supports_prompt_cache_key,
+            prompt_cache_retention,
+            thinking_level,
+            _phantom: std::marker::PhantomData,
         }
     }
 
@@ -473,7 +817,7 @@ impl<A: ChatAccumulator> OpenAiProvider<A> {
             messages.iter().map(chat_message_to_json).collect();
 
         let mut body = serde_json::json!({
-            "model": self.model_id,
+            "model": self.config.model_id,
             "messages": messages_json,
             "max_tokens": self.model_limits_val.max_output_tokens,
             "stream": true,
@@ -513,7 +857,7 @@ impl<A: ChatAccumulator> OpenAiProvider<A> {
             .collect();
 
         let mut body = serde_json::json!({
-            "model": self.model_id,
+            "model": self.config.model_id,
             "instructions": instructions,
             "input": input,
             "max_output_tokens": self.model_limits_val.max_output_tokens,
@@ -524,9 +868,9 @@ impl<A: ChatAccumulator> OpenAiProvider<A> {
             body["parallel_tool_calls"] = serde_json::json!(true);
             body["tools"] = responses_tools_json(tools);
         }
-        if let Some(level) = self.config.thinking_level() {
+        if let Some(level) = self.thinking_level {
             body["reasoning"] = serde_json::json!({
-                "effort": level.as_wire_value()
+                "effort": thinking_level_wire_value(level)
             });
         }
         self.apply_prompt_cache_fields(&mut body, messages, tools);
@@ -540,12 +884,12 @@ impl<A: ChatAccumulator> OpenAiProvider<A> {
         messages: &[LlmMessage],
         tools: &[ToolDefinition],
     ) {
-        if !self.config.supports_prompt_cache_key() {
+        if !self.supports_prompt_cache_key {
             return;
         }
 
         body["prompt_cache_key"] = serde_json::json!(self.prompt_cache_key(messages, tools));
-        if let Some(retention) = self.config.prompt_cache_retention() {
+        if let Some(retention) = self.prompt_cache_retention {
             body["prompt_cache_retention"] =
                 serde_json::json!(prompt_cache_retention_wire_value(self.api_mode, retention));
         }
@@ -560,156 +904,26 @@ impl<A: ChatAccumulator> OpenAiProvider<A> {
         let tools_text = serde_json::to_string(&tools_json).unwrap_or_default();
         format!(
             "tycoder-{}",
-            stable_hash_hex(&[self.model_id.as_str(), sys.as_str(), tools_text.as_str()])
+            stable_hash_hex(&[
+                self.config.model_id.as_str(),
+                sys.as_str(),
+                tools_text.as_str()
+            ])
         )
     }
 
     // ─── HTTP / SSE ─────────────────────────────────────────────────
 
-    #[allow(clippy::too_many_arguments)]
-    async fn stream_request(
-        client: reqwest::Client,
-        endpoint: String,
-        api_key: String,
-        extra_headers: std::collections::HashMap<String, String>,
-        body: serde_json::Value,
-        api_mode: OpenAiApiMode,
-        retry: RetryPolicy,
-        tx: mpsc::UnboundedSender<LlmEvent>,
-    ) -> Result<(), LlmError> {
-        let mut attempt = 0;
-
-        loop {
-            attempt += 1;
-            let mut req = client
-                .post(&endpoint)
-                .header("Authorization", format!("Bearer {}", api_key));
-            for (key, value) in &extra_headers {
-                req = req.header(key.as_str(), value.as_str());
-            }
-            let response = match req.json(&body).send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    if retry.should_retry_transport(attempt) {
-                        let delay = retry.delay(attempt);
-                        tracing::warn!(
-                            "LLM request failed with transport error (attempt {attempt}/{}), \
-                             retrying after {}ms: {e}",
-                            retry.max_transport_retries,
-                            delay.as_millis(),
-                        );
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                    return Err(transport_error("send request", &endpoint, e));
-                }
-            };
-
-            let status = response.status();
-            if status.is_success() {
-                match Self::parse_stream::<A>(response, api_mode, &tx).await {
-                    Ok(()) => return Ok(()),
-                    Err(LlmError::Transport(msg)) => {
-                        if retry.should_retry_transport(attempt) {
-                            let delay = retry.delay(attempt);
-                            tracing::warn!(
-                                "LLM stream read failed with transport error (attempt \
-                                 {attempt}/{}), retrying after {}ms: {msg}",
-                                retry.max_transport_retries,
-                                delay.as_millis(),
-                            );
-                            tokio::time::sleep(delay).await;
-                            continue;
-                        }
-                        return Err(LlmError::Transport(msg));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-
-            if retry.should_retry(attempt, status.as_u16()) {
-                let delay = retry.delay(attempt);
-                tracing::warn!(
-                    "LLM request failed with {}, retrying (attempt {}/{}) after {}ms",
-                    status,
-                    attempt,
-                    retry.max_retries,
-                    delay.as_millis()
-                );
-                tokio::time::sleep(delay).await;
-                continue;
-            }
-
-            let text = read_http_error_body(response, &endpoint).await;
-            if status.as_u16() >= 500 {
-                return Err(LlmError::ServerError {
-                    status: status.as_u16(),
-                    message: text,
-                });
-            }
-            return Err(LlmError::ClientError {
-                status: status.as_u16(),
-                message: text,
-            });
+    /// 构建 Authorization + extra_headers 列表。
+    fn build_headers(&self) -> Vec<(String, String)> {
+        let mut headers = vec![(
+            "Authorization".into(),
+            format!("Bearer {}", self.config.api_key),
+        )];
+        for (k, v) in &self.config.extra_headers {
+            headers.push((k.clone(), v.clone()));
         }
-    }
-
-    async fn parse_stream<ACC: ChatAccumulator>(
-        response: reqwest::Response,
-        api_mode: OpenAiApiMode,
-        tx: &mpsc::UnboundedSender<LlmEvent>,
-    ) -> Result<(), LlmError> {
-        use futures_util::StreamExt;
-        let endpoint = response.url().to_string();
-        let status = response.status();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        let content_encoding = response
-            .headers()
-            .get(reqwest::header::CONTENT_ENCODING)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        let mut stream = response.bytes_stream();
-        let mut decoder = Utf8StreamDecoder::new();
-        let mut accumulator = ACC::default();
-        let mut line_reader = SseLineReader::new();
-        let mut bytes_read = 0usize;
-
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| {
-                stream_body_error(
-                    &endpoint,
-                    status.as_u16(),
-                    content_type.as_deref(),
-                    content_encoding.as_deref(),
-                    bytes_read,
-                    e,
-                )
-            })?;
-            bytes_read += bytes.len();
-            if let Some(text) = decoder.push(&bytes) {
-                for line in line_reader.push_chunk(&text) {
-                    process_sse_line(&line, &mut accumulator, api_mode, tx);
-                }
-            }
-        }
-        if let Some(tail_text) = decoder.finish() {
-            for line in line_reader.push_chunk(&tail_text) {
-                process_sse_line(&line, &mut accumulator, api_mode, tx);
-            }
-        }
-        if let Some(line) = line_reader.flush() {
-            process_sse_line(&line, &mut accumulator, api_mode, tx);
-        }
-        if !accumulator.done_sent() {
-            let _ = tx.send(LlmEvent::Done {
-                finish_reason: "stop".into(),
-            });
-        }
-        Ok(())
+        headers
     }
 }
 
@@ -725,10 +939,9 @@ impl<A: ChatAccumulator> LlmProvider for OpenAiProvider<A> {
         let (tx, rx) = mpsc::unbounded_channel();
         let body = self.build_request_body(&messages, &tools);
 
-        let endpoint = self.endpoint();
-        let api_key = self.config.api_key.clone();
-        let extra_headers = self.config.extra_headers.clone();
         let client = self.client.clone();
+        let endpoint = self.endpoint();
+        let headers = self.build_headers();
         let api_mode = self.api_mode;
         let retry = RetryPolicy {
             max_retries: self.config.max_retries,
@@ -737,15 +950,15 @@ impl<A: ChatAccumulator> LlmProvider for OpenAiProvider<A> {
         };
 
         tokio::spawn(async move {
-            let result = Self::stream_request(
+            let mut parser = OpenAiStreamParser::<A>::new(api_mode);
+            let result = stream_sse(
                 client,
                 endpoint,
-                api_key,
-                extra_headers,
+                headers,
                 body,
-                api_mode,
                 retry,
                 tx.clone(),
+                &mut parser,
             )
             .await;
             if let Err(e) = result {
@@ -761,10 +974,18 @@ impl<A: ChatAccumulator> LlmProvider for OpenAiProvider<A> {
     fn model_limits(&self) -> ModelLimits {
         self.model_limits_val.clone()
     }
+
+    fn provider_name(&self) -> &'static str {
+        match self.api_mode {
+            OpenAiApiMode::ChatCompletions => "openai",
+            OpenAiApiMode::Responses => "openai-responses",
+        }
+    }
 }
 
 // ─── SSE 行处理 ─────────────────────────────────────────────────────────
 
+#[cfg(test)]
 fn process_sse_line(
     line: &str,
     accumulator: &mut impl ChatAccumulator,
@@ -797,6 +1018,7 @@ fn emit_done_once(accumulator: &mut impl ChatAccumulator, tx: &mpsc::UnboundedSe
     });
 }
 
+#[cfg(test)]
 fn process_sse_data(
     data: &str,
     accumulator: &mut impl ChatAccumulator,
@@ -812,11 +1034,11 @@ fn process_sse_data(
         .chars()
         .filter(|c| !c.is_control() || c.is_whitespace())
         .collect();
-    if cleaned != data {
-        if let Ok(event) = serde_json::from_str::<serde_json::Value>(&cleaned) {
-            ingest_sse_event(&event, accumulator, api_mode, tx);
-            return;
-        }
+    if cleaned != data
+        && let Ok(event) = serde_json::from_str::<serde_json::Value>(&cleaned)
+    {
+        ingest_sse_event(&event, accumulator, api_mode, tx);
+        return;
     }
 
     let api_mode_name = match api_mode {
@@ -938,12 +1160,39 @@ pub type StandardProvider = OpenAiProvider<StandardAccumulator>;
 #[cfg(test)]
 mod tests {
     use tycoder_core::{
-        config::OpenAiApiMode,
         llm::*,
         tool::{ExecutionMode, ToolDefinition, ToolOrigin},
     };
 
     use super::*;
+
+    #[test]
+    fn chat_tool_call_message_preserves_content_and_reasoning_content() {
+        use tycoder_core::llm::{LlmContent, LlmMessage, LlmRole};
+
+        let message = LlmMessage {
+            role: LlmRole::Assistant,
+            content: vec![
+                LlmContent::Text {
+                    text: "checking".into(),
+                },
+                LlmContent::ToolCall {
+                    call_id: "call_1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "a.rs"}),
+                },
+            ],
+            name: None,
+            reasoning_content: Some("private reasoning".into()),
+        };
+
+        let value = chat_message_to_json(&message);
+
+        assert_eq!(value["role"], "assistant");
+        assert_eq!(value["content"], "checking");
+        assert_eq!(value["reasoning_content"], "private reasoning");
+        assert_eq!(value["tool_calls"][0]["id"], "call_1");
+    }
 
     fn drain_events(rx: &mut mpsc::UnboundedReceiver<LlmEvent>) -> Vec<LlmEvent> {
         let mut events = Vec::new();
@@ -958,19 +1207,25 @@ mod tests {
         supports_cache_key: bool,
         thinking_level: Option<ThinkingLevel>,
     ) -> StandardProvider {
-        use tycoder_core::llm::{OpenAiProviderExtras, ProviderExtras};
+        let extras = serde_json::json!({
+            "supports_prompt_cache_key": supports_cache_key,
+            "prompt_cache_retention": if supports_cache_key {
+                PromptCacheRetention::TwentyFourHours
+            } else {
+                PromptCacheRetention::InMemory
+            },
+            "thinking_level": thinking_level,
+        });
         let config = LlmClientConfig {
             base_url: "https://api.test/v1".into(),
             api_key: "sk-test".into(),
-            extras: ProviderExtras::OpenAi(OpenAiProviderExtras {
-                supports_prompt_cache_key: supports_cache_key,
-                prompt_cache_retention: supports_cache_key
-                    .then_some(PromptCacheRetention::TwentyFourHours),
-                thinking_level,
-            }),
+            model_id: "gpt-test".into(),
+            max_tokens: Some(1024),
+            context_limit: Some(8192),
+            extras,
             ..LlmClientConfig::default()
         };
-        StandardProvider::new(config, api_mode, "gpt-test".into(), Some(1024), Some(8192))
+        StandardProvider::new(config, api_mode)
     }
 
     fn sample_tool() -> ToolDefinition {

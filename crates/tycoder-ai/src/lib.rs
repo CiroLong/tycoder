@@ -6,37 +6,37 @@
 
 mod error;
 mod http;
-mod providers;
 mod retry;
 mod serialization;
 mod sse_decoder;
 
+pub mod providers;
+
 use std::sync::Arc;
 
-use providers::openai::StandardProvider;
-use tycoder_core::{
-    config::OpenAiApiMode,
-    llm::{LlmClientConfig, LlmProvider},
-};
+use providers::anthropic::AnthropicProvider;
+use providers::gemini::GeminiProvider;
+use providers::openai::{OpenAiApiMode, StandardProvider};
+use tycoder_core::llm::{LlmClientConfig, LlmProvider};
 
-/// 根据 `provider_kind`、`base_url` 和 `model_id` 创建 LLM provider。
+/// 根据 `provider_kind` 创建 LLM provider。
 ///
+/// `api_mode` 从 `config.extras.api_mode` 解析，缺省为 `ChatCompletions`。
 /// 未知 `provider_kind` 默认走 OpenAI 兼容路径。
 pub fn create_provider(
     provider_kind: &str,
     config: LlmClientConfig,
-    api_mode: OpenAiApiMode,
-    model_id: String,
-    max_tokens: Option<u32>,
-    context_limit: Option<usize>,
 ) -> Arc<dyn LlmProvider> {
     match provider_kind {
-        _ => Arc::new(StandardProvider::new(
-            config,
-            api_mode,
-            model_id,
-            max_tokens,
-            context_limit,
-        )),
+        "anthropic" => Arc::new(AnthropicProvider::new(config)),
+        "gemini" => Arc::new(GeminiProvider::new(config)),
+        _ => {
+            let api_mode = config
+                .extras
+                .get("api_mode")
+                .and_then(|v| serde_json::from_value::<OpenAiApiMode>(v.clone()).ok())
+                .unwrap_or(OpenAiApiMode::ChatCompletions);
+            Arc::new(StandardProvider::new(config, api_mode))
+        }
     }
 }

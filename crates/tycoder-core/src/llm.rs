@@ -281,30 +281,9 @@ pub enum LlmError {
     StreamParse(String),
 }
 
-/// OpenAI prompt cache retention 声明。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PromptCacheRetention {
-    /// 使用服务端默认的短期内存缓存。
-    InMemory,
-    /// 请求保留更长的 24 小时缓存。
-    #[serde(rename = "24h")]
-    TwentyFourHours,
-}
-
-impl PromptCacheRetention {
-    /// 返回 OpenAI 兼容请求体中的 wire 值。
-    pub fn as_wire_value(self) -> &'static str {
-        match self {
-            Self::InMemory => "in_memory",
-            Self::TwentyFourHours => "24h",
-        }
-    }
-}
-
 /// 推理强度级别（跨模型选项的标准化抽象）。
 ///
-/// DeepSeek reasoning-effort tier: "off" | "low" | "medium" | "high" | "max".
+/// *注意*：本枚举仅定义概念，具体 wire 映射由各 provider 自行负责。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingLevel {
@@ -315,40 +294,7 @@ pub enum ThinkingLevel {
     Max,
 }
 
-impl ThinkingLevel {
-    /// 返回 OpenAI Responses `reasoning.effort` 的 wire 值。
-    pub fn as_wire_value(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Max => "max",
-        }
-    }
-}
-
-/// OpenAI 兼容 API 的 provider 特有选项（prompt cache、thinking level 等）。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct OpenAiProviderExtras {
-    /// 当前 provider 是否支持 OpenAI `prompt_cache_key`。
-    pub supports_prompt_cache_key: bool,
-    /// 可选的 OpenAI prompt cache retention。
-    pub prompt_cache_retention: Option<PromptCacheRetention>,
-    /// 可选的推理强度（用于 OpenAI Responses `reasoning.effort`）。
-    pub thinking_level: Option<ThinkingLevel>,
-}
-
-/// Provider 特有配置；通用字段留在 [`LlmClientConfig`]。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ProviderExtras {
-    #[default]
-    None,
-    OpenAi(OpenAiProviderExtras),
-}
-
-/// LLM 客户端配置（跨 provider 通用字段 + [`ProviderExtras`]）。
+/// LLM 客户端配置（跨 provider 通用字段 + 可选的 provider 特有 extras）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmClientConfig {
     /// API 端点的基础 URL。
@@ -365,46 +311,35 @@ pub struct LlmClientConfig {
     pub retry_base_delay_ms: u64,
     /// 当前模型是否为 reasoning/thinking 模式。
     pub reasoning: bool,
-    /// Provider 特有选项。
-    pub extras: ProviderExtras,
+    /// Provider 特有选项（JSON blob，各 provider 自行解析）。
+    #[serde(default)]
+    pub extras: serde_json::Value,
     /// 额外的 HTTP 请求头。
+    #[serde(default)]
     pub extra_headers: std::collections::HashMap<String, String>,
-}
-
-impl LlmClientConfig {
-    pub fn openai_extras(&self) -> Option<&OpenAiProviderExtras> {
-        match &self.extras {
-            ProviderExtras::OpenAi(extras) => Some(extras),
-            ProviderExtras::None => None,
-        }
-    }
-
-    pub fn supports_prompt_cache_key(&self) -> bool {
-        self.openai_extras()
-            .is_some_and(|e| e.supports_prompt_cache_key)
-    }
-
-    pub fn prompt_cache_retention(&self) -> Option<PromptCacheRetention> {
-        self.openai_extras().and_then(|e| e.prompt_cache_retention)
-    }
-
-    pub fn thinking_level(&self) -> Option<ThinkingLevel> {
-        self.openai_extras().and_then(|e| e.thinking_level)
-    }
+    /// 模型 ID（如 "gpt-4o"、"claude-sonnet-4-6" 等）。
+    pub model_id: String,
+    /// 最大输出 token 数。
+    pub max_tokens: Option<u32>,
+    /// 模型上下文窗口上限（输入 token 数）。
+    pub context_limit: Option<usize>,
 }
 
 impl Default for LlmClientConfig {
     fn default() -> Self {
         Self {
-            base_url: "https://api.deepseek.com".into(),
+            base_url: String::new(),
             api_key: String::new(),
             connect_timeout_secs: 10,
             read_timeout_secs: 90,
             max_retries: 2,
             retry_base_delay_ms: 250,
             reasoning: false,
-            extras: ProviderExtras::None,
+            extras: serde_json::Value::Null,
             extra_headers: std::collections::HashMap::new(),
+            model_id: String::new(),
+            max_tokens: Some(8192),
+            context_limit: Some(1_000_000),
         }
     }
 }
@@ -427,6 +362,9 @@ pub trait LlmProvider: Send + Sync {
 
     /// 返回模型的上下文窗口限制。
     fn model_limits(&self) -> ModelLimits;
+
+    /// Provider 名称，用于日志、指标等诊断用途（如 "openai"、"anthropic"）。
+    fn provider_name(&self) -> &'static str;
 }
 
 /// 模型的上下文窗口限制。

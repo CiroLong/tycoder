@@ -5,5 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-tokio.workspace = true
+tokio = { workspace = true }
 tycoder-ai = { path = "../tycoder-ai" }
+tycoder-core = { path = "../tycoder-core" }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+dotenvy = { workspace = true }

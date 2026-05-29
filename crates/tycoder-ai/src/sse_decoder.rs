@@ -224,6 +224,106 @@ pub(crate) fn clean_json_fragment(fragment: &str) -> String {
         .collect()
 }
 
+// ─── SseEvent & SseStreamParser ──────────────────────────────────────────
+
+/// 一条完整的 SSE 事件。
+///
+/// SSE 协议用一个空行分隔消息。每条消息由一个可选的 `event:` 行
+/// 和至少一个 `data:` 行组成。
+#[derive(Debug, Clone)]
+pub struct SseEvent {
+    /// 事件类型（`event:` 行），没有则为空串。
+    pub event_type: String,
+    /// 数据载荷（`data:` 行拼接，多行用 `\n` 连接）。
+    pub data: String,
+}
+
+impl SseEvent {
+    /// 从一条 SSE 消息的各行构造事件。
+    fn from_lines(lines: &[String]) -> Option<Self> {
+        let mut event_type = String::new();
+        let mut data_parts: Vec<&str> = Vec::new();
+
+        for line in lines {
+            if let Some(et) = line.strip_prefix("event:") {
+                event_type = et.trim().to_string();
+            } else if let Some(d) = line.strip_prefix("data:") {
+                data_parts.push(d.trim());
+            }
+            // 忽略不以 "event:" 或 "data:" 开头的行（注释、id、retry 等）
+        }
+
+        if data_parts.is_empty() {
+            return None;
+        }
+
+        Some(SseEvent {
+            event_type,
+            data: data_parts.join("\n"),
+        })
+    }
+}
+
+/// SSE 字节流解析器（Layer 1）。
+///
+/// 包装 [`Utf8StreamDecoder`] 和 [`SseLineReader`]，按 SSE 协议边界
+/// （空行）切割完整事件，输出 [`SseEvent`]。
+pub struct SseStreamParser {
+    utf8: Utf8StreamDecoder,
+    line_reader: SseLineReader,
+    pending_lines: Vec<String>,
+}
+
+impl SseStreamParser {
+    pub fn new() -> Self {
+        Self {
+            utf8: Utf8StreamDecoder::new(),
+            line_reader: SseLineReader::new(),
+            pending_lines: Vec::new(),
+        }
+    }
+
+    /// 追加原始字节块，返回本次产出的完整 [`SseEvent`] 列表。
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        let Some(text) = self.utf8.push(chunk) else {
+            return events;
+        };
+        for line in self.line_reader.push_chunk(&text) {
+            if line.is_empty() {
+                if let Some(event) = SseEvent::from_lines(&self.pending_lines) {
+                    events.push(event);
+                }
+                self.pending_lines.clear();
+            } else {
+                self.pending_lines.push(line);
+            }
+        }
+        events
+    }
+
+    /// 流结束时刷新尾部缓冲，返回可能残留的最后一个事件。
+    pub fn finish(&mut self) -> Option<SseEvent> {
+        if let Some(tail) = self.utf8.finish() {
+            for line in self.line_reader.push_chunk(&tail) {
+                self.pending_lines.push(line);
+            }
+        }
+        if let Some(line) = self.line_reader.flush() {
+            self.pending_lines.push(line);
+        }
+        let event = SseEvent::from_lines(&self.pending_lines);
+        self.pending_lines.clear();
+        event
+    }
+}
+
+impl Default for SseStreamParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ----------------Tests------------------------------------
 
 #[cfg(test)]
