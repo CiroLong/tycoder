@@ -1,0 +1,29 @@
+[package]
+name = "tycoder-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LLM provider integrations and streaming"
+
+[dependencies]
+bytes = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, optional = true }
+tycoder-core.workspace = true
+
+[features]
+default = [
+    "reqwest-transport",
+    "providers-openai",
+    "providers-anthropic",
+    "providers-gemini",
+    "stream",
+]
+reqwest-transport = ["dep:bytes", "dep:futures-util", "dep:reqwest", "dep:tokio"]
+providers-openai = ["reqwest-transport"]
+providers-anthropic = ["reqwest-transport"]
+providers-gemini = ["reqwest-transport"]
+stream = []

@@ -1,0 +1,10 @@
+[package]
+name = "tycoder-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LLM core models"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
