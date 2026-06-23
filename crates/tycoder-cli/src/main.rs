@@ -1,13 +1,13 @@
 //! tycoder-cli — LLM 对话入口。
 //!
 //! ```text
-//! tycoder [--no-stream|-n] [PROMPT...]
+//! tycoder [--env-file PATH] [--no-stream|-n] [PROMPT...]
 //! ```
 //!
 //! **One-shot 模式**：管道 stdin 或 CLI 参数 → 一次请求/响应后退出。
 //! **REPL 模式**（默认，TTY 且无参数）：交互式多轮对话。
 //!
-//! 环境变量（自动从 `.env` 加载）：
+//! 环境变量（自动从 `.env` 加载；`--env-file` 可覆盖）：
 //! - `TYCODER_BASE_URL`（默认按 provider：OpenAI/Anthropic/Gemini）
 //! - `TYCODER_API_KEY`（必填）
 //! - `TYCODER_MODEL`（默认按 provider）
@@ -23,16 +23,21 @@ use tycoder_core::llm::{LlmClientConfig, LlmEvent, LlmMessage};
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
 
-    let (no_stream, prompt_args) = parse_args(std::env::args())?;
+    let cli_args = parse_args(std::env::args())?;
+    if let Some(env_file) = &cli_args.env_file {
+        dotenvy::from_path_override(env_file)
+            .with_context(|| format!("Failed to load env file: {env_file}"))?;
+    }
+
     let provider_kind = std::env::var("TYCODER_PROVIDER").unwrap_or_else(|_| "openai".into());
     let config = build_config(&provider_kind)?;
     let provider = create_provider(&provider_kind, config);
 
-    let input = read_input(prompt_args)?;
+    let input = read_input(cli_args.prompt_args)?;
 
     // One-shot 模式：有明确输入
     if let Some(text) = input {
-        run_one_shot(&*provider, text, no_stream).await?;
+        run_one_shot(&*provider, text, cli_args.no_stream).await?;
     } else {
         // REPL 模式：交互循环
         repl(&*provider).await?;
@@ -241,22 +246,43 @@ async fn repl(provider: &(dyn tycoder_core::llm::LlmProvider + '_)) -> anyhow::R
 
 // ─── Args & Input ────────────────────────────────────────────────────────
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<(bool, Vec<String>)> {
+struct CliArgs {
+    no_stream: bool,
+    env_file: Option<String>,
+    prompt_args: Vec<String>,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<CliArgs> {
     let _bin = args.next();
     let mut no_stream = false;
+    let mut env_file = None;
     let mut prompt_args = Vec::new();
 
-    for arg in args {
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--no-stream" | "-n" => no_stream = true,
+            "--env-file" => {
+                let Some(path) = args.next() else {
+                    bail!(
+                        "Missing value for --env-file. Usage: tycoder [--env-file PATH] [--no-stream|-n] [PROMPT...]"
+                    );
+                };
+                env_file = Some(path);
+            }
             other if other.starts_with('-') => {
-                bail!("Unknown flag: {other}. Usage: tycoder [--no-stream|-n] [PROMPT...]");
+                bail!(
+                    "Unknown flag: {other}. Usage: tycoder [--env-file PATH] [--no-stream|-n] [PROMPT...]"
+                );
             }
             _ => prompt_args.push(arg),
         }
     }
 
-    Ok((no_stream, prompt_args))
+    Ok(CliArgs {
+        no_stream,
+        env_file,
+        prompt_args,
+    })
 }
 
 /// 返回 `Some(text)` 表示 one-shot，`None` 表示进入 REPL。

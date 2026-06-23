@@ -310,6 +310,7 @@ struct ToolCallPartial {
     name: Option<String>,
     started: bool,
     pending_arguments: String,
+    arguments: String,
 }
 
 #[derive(Debug, Default)]
@@ -319,6 +320,7 @@ struct ResponseToolCallPartial {
     started: bool,
     arguments_delta_seen: bool,
     pending_arguments: String,
+    arguments: String,
 }
 
 /// 标准 OpenAI 格式的流累积器。
@@ -384,6 +386,7 @@ impl StandardAccumulator {
             if arguments.is_empty() {
                 return;
             }
+            partial.arguments.push_str(&arguments);
             if partial.started {
                 let _ = tx.send(LlmEvent::ToolCallDelta {
                     call_id: chat_tool_call_id(index, partial),
@@ -395,6 +398,19 @@ impl StandardAccumulator {
         }
     }
 
+    fn emit_chat_tool_call_ends(&self, tx: &mpsc::UnboundedSender<LlmEvent>) {
+        for (index, partial) in &self.tool_calls {
+            if !partial.started {
+                continue;
+            }
+            let name = partial.name.clone().unwrap_or_default();
+            let _ = tx.send(LlmEvent::ToolCallEnd {
+                call_id: chat_tool_call_id(*index, partial),
+                name,
+                arguments: partial.arguments.clone(),
+            });
+        }
+    }
     fn ingest_chat_tool_call_delta(
         &mut self,
         index: u64,
@@ -447,6 +463,26 @@ impl StandardAccumulator {
             });
         }
         Some(call_id)
+    }
+
+    fn emit_response_tool_end(
+        &self,
+        item_id: &str,
+        call_id: String,
+        tx: &mpsc::UnboundedSender<LlmEvent>,
+    ) {
+        let Some(partial) = self.response_tool_items.get(item_id) else {
+            return;
+        };
+        if !partial.started {
+            return;
+        }
+        let name = partial.name.clone().unwrap_or_default();
+        let _ = tx.send(LlmEvent::ToolCallEnd {
+            call_id,
+            name,
+            arguments: partial.arguments.clone(),
+        });
     }
 }
 
@@ -510,6 +546,7 @@ impl ChatAccumulator for StandardAccumulator {
                 if let Some(finish) = choice["finish_reason"].as_str()
                     && !self.done_sent
                 {
+                    self.emit_chat_tool_call_ends(tx);
                     self.done_sent = true;
                     let _ = tx.send(LlmEvent::Done {
                         finish_reason: finish.to_string(),
@@ -579,6 +616,7 @@ impl ChatAccumulator for StandardAccumulator {
                 {
                     let partial = self.response_tool_items.entry(item_id.clone()).or_default();
                     partial.arguments_delta_seen = true;
+                    partial.arguments.push_str(&arguments);
                     let _ = tx.send(LlmEvent::ToolCallDelta {
                         call_id,
                         delta: arguments,
@@ -601,6 +639,7 @@ impl ChatAccumulator for StandardAccumulator {
                         .entry(item_id.to_string())
                         .or_default();
                     partial.arguments_delta_seen = true;
+                    partial.arguments.push_str(&delta);
                     if partial.started {
                         let _ = tx.send(LlmEvent::ToolCallDelta { call_id, delta });
                     } else {
@@ -624,18 +663,18 @@ impl ChatAccumulator for StandardAccumulator {
                     self.emit_response_tool_start(&item_id, tx)
                         .unwrap_or(fallback_call_id)
                 };
-                let partial = self.response_tool_items.entry(item_id).or_default();
+                let partial = self.response_tool_items.entry(item_id.clone()).or_default();
                 if !partial.arguments_delta_seen
                     && let Some(arguments) = event.get("arguments").and_then(json_argument_fragment)
+                    && !arguments.is_empty()
                 {
-                    if arguments.is_empty() {
-                        return;
-                    }
+                    partial.arguments.push_str(&arguments);
                     let _ = tx.send(LlmEvent::ToolCallDelta {
-                        call_id,
+                        call_id: call_id.clone(),
                         delta: arguments,
                     });
                 }
+                self.emit_response_tool_end(&item_id, call_id, tx);
             }
             "response.completed" if !self.done_sent => {
                 self.done_sent = true;
@@ -1340,6 +1379,43 @@ mod tests {
     }
 
     #[test]
+    fn chat_tool_call_end_contains_full_arguments() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+
+        acc.ingest_chat_completion(
+            &serde_json::json!({
+                "choices": [{"delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "function": {"name": "get_weather", "arguments": "{\"location\""}
+                }]}}]
+            }),
+            &tx,
+        );
+        acc.ingest_chat_completion(
+            &serde_json::json!({
+                "choices": [{
+                    "delta": {"tool_calls": [{
+                        "index": 0,
+                        "function": {"arguments": ":\"Hangzhou\"}"}
+                    }]},
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+            &tx,
+        );
+
+        let events = drain_events(&mut rx);
+        assert!(events.iter().any(|e| matches!(
+            e, LlmEvent::ToolCallEnd { call_id, name, arguments }
+            if call_id == "call_1"
+                && name == "get_weather"
+                && arguments == "{\"location\":\"Hangzhou\"}"
+        )));
+    }
+
+    #[test]
     fn chat_tool_call_accepts_object_arguments_from_compat_providers() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
@@ -1626,6 +1702,31 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e, LlmEvent::ToolCallDelta { call_id, delta }
             if call_id == "i1" && delta == "{\"path\":\"Cargo.toml\"}"
+        )));
+    }
+
+    #[test]
+    fn responses_done_emits_tool_call_end() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+
+        acc.ingest_responses(
+            &serde_json::json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "i1",
+                "call_id": "c1",
+                "name": "get_weather",
+                "arguments": "{\"location\":\"Hangzhou\"}"
+            }),
+            &tx,
+        );
+
+        let events = drain_events(&mut rx);
+        assert!(events.iter().any(|e| matches!(
+            e, LlmEvent::ToolCallEnd { call_id, name, arguments }
+            if call_id == "c1"
+                && name == "get_weather"
+                && arguments == "{\"location\":\"Hangzhou\"}"
         )));
     }
 

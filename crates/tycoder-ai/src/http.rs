@@ -9,11 +9,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tycoder_core::llm::{LlmClientConfig, LlmError, LlmEvent};
 
-use crate::{
-    providers::StreamEventParser,
-    retry::RetryPolicy,
-    sse_decoder::SseStreamParser,
-};
+use crate::{providers::StreamEventParser, retry::RetryPolicy, sse_decoder::SseStreamParser};
 
 /// 根据 LlmClientConfig 构建 reqwest::Client。
 pub fn build_client(config: &LlmClientConfig) -> reqwest::Client {
@@ -26,7 +22,6 @@ pub fn build_client(config: &LlmClientConfig) -> reqwest::Client {
             reqwest::Client::new()
         })
 }
-
 
 /// 读取非 2xx 响应体；传输失败时记录并返回空串（仍附带 HTTP 状态码）。
 pub async fn read_http_error_body(response: reqwest::Response, endpoint: &str) -> String {
@@ -42,8 +37,6 @@ pub async fn read_http_error_body(response: reqwest::Response, endpoint: &str) -
         }
     }
 }
-
-
 
 fn truncate_str(s: &str, max_chars: usize) -> &str {
     if s.len() <= max_chars {

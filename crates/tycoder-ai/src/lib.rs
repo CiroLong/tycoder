@@ -23,10 +23,7 @@ use tycoder_core::llm::{LlmClientConfig, LlmProvider};
 ///
 /// `api_mode` 从 `config.extras.api_mode` 解析，缺省为 `ChatCompletions`。
 /// 未知 `provider_kind` 默认走 OpenAI 兼容路径。
-pub fn create_provider(
-    provider_kind: &str,
-    config: LlmClientConfig,
-) -> Arc<dyn LlmProvider> {
+pub fn create_provider(provider_kind: &str, config: LlmClientConfig) -> Arc<dyn LlmProvider> {
     match provider_kind {
         "anthropic" => Arc::new(AnthropicProvider::new(config)),
         "gemini" => Arc::new(GeminiProvider::new(config)),

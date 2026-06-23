@@ -12,9 +12,7 @@ use tokio::{
 use tycoder_ai::providers::anthropic::AnthropicProvider;
 use tycoder_core::llm::{LlmClientConfig, LlmEvent, LlmProvider};
 
-fn drain_events(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<LlmEvent>,
-) -> Vec<LlmEvent> {
+fn drain_events(rx: &mut tokio::sync::mpsc::UnboundedReceiver<LlmEvent>) -> Vec<LlmEvent> {
     let mut events = Vec::new();
     while let Ok(event) = rx.try_recv() {
         events.push(event);
@@ -34,7 +32,9 @@ fn test_config(base_url: String) -> LlmClientConfig {
 }
 
 async fn serve_sse(port: u16, body: Vec<u8>) {
-    let listener = TcpListener::bind(format!("127.0.0.1:{port}")).await.unwrap();
+    let listener = TcpListener::bind(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = [0_u8; 4096];
@@ -162,7 +162,11 @@ async fn anthropic_streams_tool_use() {
         .collect();
     assert_eq!(deltas, r#"{"path":"Cargo.toml"}"#);
 
-    assert!(events.iter().any(|e| matches!(e, LlmEvent::ToolCallEnd { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, LlmEvent::ToolCallEnd { .. }))
+    );
     assert!(events.iter().any(|e| matches!(e, LlmEvent::Done { .. })));
 }
 

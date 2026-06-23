@@ -101,11 +101,7 @@ fn anthropic_message_to_json(message: &LlmMessage) -> Option<Value> {
                         tool_call_id,
                         content,
                         is_error,
-                    } => AnthropicContentMapper::tool_result(
-                        tool_call_id,
-                        content,
-                        *is_error,
-                    ),
+                    } => AnthropicContentMapper::tool_result(tool_call_id, content, *is_error),
                     _ => None,
                 })
                 .collect();
@@ -209,7 +205,10 @@ impl StreamEventParser for AnthropicStreamParser {
         let value = match serde_json::from_str::<Value>(data) {
             Ok(v) => v,
             Err(_) => {
-                tracing::warn!("Failed to parse Anthropic SSE data: {:?}", &data[..data.len().min(80)]);
+                tracing::warn!(
+                    "Failed to parse Anthropic SSE data: {:?}",
+                    &data[..data.len().min(80)]
+                );
                 return;
             }
         };
@@ -298,9 +297,7 @@ impl StreamEventParser for AnthropicStreamParser {
             }
 
             "message_delta" => {
-                self.stop_reason = value["delta"]["stop_reason"]
-                    .as_str()
-                    .map(str::to_string);
+                self.stop_reason = value["delta"]["stop_reason"].as_str().map(str::to_string);
                 if let Some(usage) = value.get("usage")
                     && let Some(output_tokens) = usage["output_tokens"].as_u64()
                 {
@@ -623,10 +620,7 @@ mod tests {
             ),
             &tx,
         );
-        parser.ingest_event(
-            sse_event("message_stop", r#"{"type":"message_stop"}"#),
-            &tx,
-        );
+        parser.ingest_event(sse_event("message_stop", r#"{"type":"message_stop"}"#), &tx);
 
         let events = drain(&mut rx);
         assert!(events.iter().any(|e| matches!(e, LlmEvent::Usage { .. })));
@@ -693,4 +687,3 @@ mod tests {
         assert!(matches!(&events[0], LlmEvent::Done { finish_reason } if finish_reason == "stop"));
     }
 }
-

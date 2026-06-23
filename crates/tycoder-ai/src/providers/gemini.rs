@@ -128,10 +128,7 @@ fn build_gemini_request_body(
     max_tokens: u32,
 ) -> Value {
     let system_parts = extract_system_parts(messages);
-    let contents: Vec<Value> = messages
-        .iter()
-        .filter_map(gemini_message_to_json)
-        .collect();
+    let contents: Vec<Value> = messages.iter().filter_map(gemini_message_to_json).collect();
 
     let mut body = serde_json::json!({
         "contents": contents,
@@ -263,14 +260,15 @@ impl StreamEventParser for GeminiStreamParser {
                     // args may be an object; serialize back to JSON string
                     let args_str = fc["args"].to_string();
 
-                    let state = self.function_calls.entry(idx).or_insert_with(|| {
-                        FunctionCallState {
-                            name: Some(name.clone()),
-                            args_json: String::new(),
-                            emitted_len: 0,
-                            started: false,
-                        }
-                    });
+                    let state =
+                        self.function_calls
+                            .entry(idx)
+                            .or_insert_with(|| FunctionCallState {
+                                name: Some(name.clone()),
+                                args_json: String::new(),
+                                emitted_len: 0,
+                                started: false,
+                            });
 
                     if !state.started {
                         state.started = true;
@@ -354,7 +352,8 @@ impl GeminiProvider {
     }
 
     fn build_headers(&self) -> Vec<(String, String)> {
-        let mut headers: Vec<(String, String)> = vec![("content-type".into(), "application/json".into())];
+        let mut headers: Vec<(String, String)> =
+            vec![("content-type".into(), "application/json".into())];
         for (k, v) in &self.config.extra_headers {
             headers.push((k.clone(), v.clone()));
         }
@@ -442,11 +441,15 @@ mod tests {
         let mut parser = GeminiStreamParser::default();
 
         parser.ingest_event(
-            sse_event(r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hello"}]}}]}"#),
+            sse_event(
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hello"}]}}]}"#,
+            ),
             &tx,
         );
         parser.ingest_event(
-            sse_event(r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hello world"}]}}]}"#),
+            sse_event(
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hello world"}]}}]}"#,
+            ),
             &tx,
         );
         parser.ingest_event(
@@ -466,7 +469,11 @@ mod tests {
             .collect();
         assert_eq!(text, "Hello world!");
 
-        assert!(events.iter().any(|e| matches!(e, LlmEvent::Done { finish_reason } if finish_reason == "STOP")));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, LlmEvent::Done { finish_reason } if finish_reason == "STOP"))
+        );
     }
 
     #[test]
